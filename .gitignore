@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.log
+# preferências e caminhos deste computador
+settings.json
+keepalive.vbs
