@@ -20,7 +20,7 @@ python -m venv .venv
 
 O `requirements.txt` instala tudo o que o player usa, incluindo o `comtypes`.
 
-Depois da primeira vez, o player sempre inicia com o Windows. Se você escolher "Sair", ele volta quando o YouTube Music abrir.
+Depois da primeira vez, o player sempre inicia com o Windows. Se você escolher "Fechar", ele sai da barra, mas o ícone continua na bandeja, nos ícones ocultos: clique nele para trazer o player de volta. Ele também volta quando o YouTube Music abrir. Para encerrar e tirar o ícone, feche o player e escolha "Sair" no menu do ícone.
 
 Clique com o botão direito no player para mudar o lado, a largura e as outras opções. As preferências ficam em `settings.json`, criado na própria pasta.
 

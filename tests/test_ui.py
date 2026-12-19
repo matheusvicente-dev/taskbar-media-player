@@ -80,6 +80,11 @@ class PlayerTest(TempSettings):
             patch = mock.patch.object(main, name)
             patch.start()
             self.addCleanup(patch.stop)
+        # Never the real ones: the user's own player may be running
+        for name in ("youtube_music_open", "take_show_request"):
+            patch = mock.patch.object(main, name, return_value=False)
+            setattr(self, name, patch.start())
+            self.addCleanup(patch.stop)
         self.player = main.TaskbarPlayerWindow(AppSettings())
         self.addCleanup(self.player.deleteLater)
 
@@ -93,6 +98,44 @@ class PlayerTest(TempSettings):
         self.assertFalse(self.player.isHidden())
         self.player._on_slot_changed(None)
         self.assertTrue(self.player.isHidden())
+
+    def menu_labels(self):
+        menu = self.player._build_menu()  # kept: its actions die with it
+        return [action.text() for action in menu.actions()]
+
+    def test_closing_leaves_the_tray_icon_to_bring_it_back(self):
+        self.player._on_slot_changed(mock.sentinel.slot)
+        self.assertIn("Fechar", self.menu_labels())
+        self.assertNotIn("Sair", self.menu_labels())
+        self.player._close_to_tray()
+        self.player._apply_media_state(SONG)  # a new song must not bring it back
+        self.player._on_slot_changed(mock.sentinel.slot)
+        self.assertTrue(self.player.isHidden())
+        self.player._tray.hide.assert_not_called()
+        self.assertIn("Mostrar player", self.menu_labels())
+        self.assertIn("Sair", self.menu_labels())
+        # QSystemTrayIcon is mocked, so this is the same object the player compares with
+        self.player._on_tray_activated(main.QSystemTrayIcon.ActivationReason.Trigger)
+        self.assertFalse(self.player.isHidden())
+        self.assertFalse(self.player._reopen_timer.isActive())
+
+    def test_closed_comes_back_with_youtube_music_or_when_started_again(self):
+        self.player._on_slot_changed(mock.sentinel.slot)
+        self.youtube_music_open.return_value = True
+        self.player._close_to_tray()
+        self.player._watch_reopen()  # already open when the player closed: does not count
+        self.assertTrue(self.player.isHidden())
+        self.youtube_music_open.return_value = False
+        self.player._watch_reopen()
+        self.assertTrue(self.player.isHidden())
+        self.youtube_music_open.return_value = True
+        self.player._watch_reopen()
+        self.assertFalse(self.player.isHidden())
+
+        self.player._close_to_tray()
+        self.take_show_request.return_value = True
+        self.player._watch_reopen()
+        self.assertFalse(self.player.isHidden())
 
     def test_flyouts_stay_above_the_taskbar_and_inside_the_screen(self):
         screen = QApplication.primaryScreen().geometry()

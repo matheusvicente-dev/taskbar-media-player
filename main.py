@@ -49,12 +49,15 @@ from config import (
     get_youtube_music_exe,
     read_taskbar_theme,
 )
+from launcher import youtube_music_open
 from media_controller import MediaController, MediaState
 from taskbar_host import TaskbarHost, TaskbarSlot
 from win_taskbar import (
     acquire_single_instance_mutex,
+    ask_running_player_to_show,
     get_default_youtube_music_shortcut,
     open_or_focus_app,
+    take_show_request,
 )
 
 ANIM_INTERVAL_MS = 33
@@ -350,6 +353,8 @@ class TaskbarPlayerWindow(QWidget):
         self._was_held = False
         self._has_slot = False
         self._on_screen = False
+        self._closed = False  # only the tray icon is left
+        self._youtube_was_open = False
         self.relaunch = False
 
         self._audio_monitor = AudioLevelMonitor()
@@ -403,6 +408,10 @@ class TaskbarPlayerWindow(QWidget):
         self._theme_timer.setInterval(2000)
         self._theme_timer.timeout.connect(self._refresh_theme)
         self._theme_timer.start()
+
+        self._reopen_timer = QTimer(self)
+        self._reopen_timer.setInterval(1000)
+        self._reopen_timer.timeout.connect(self._watch_reopen)
 
         self._host = TaskbarHost(self, settings.side, settings.width, MIN_WIDTH)
         self._host.slot_changed.connect(self._on_slot_changed)
@@ -504,6 +513,8 @@ class TaskbarPlayerWindow(QWidget):
             menu.addAction(action)
 
         s = self.settings
+        if self._closed:
+            add("Mostrar player", self._reopen)
         add("Abrir YouTube Music", self._open_youtube_music)
         menu.addSeparator()
         add("Personalizar…", self.open_customizer)
@@ -516,7 +527,10 @@ class TaskbarPlayerWindow(QWidget):
         add("Animar com a música", self._toggle_animated_waves, s.animated_waves)
         add("Ocultar quando não houver música", self._toggle_hide_idle, s.hide_when_no_media)
         menu.addSeparator()
-        add("Sair", self._quit)
+        if self._closed:
+            add("Sair", self._quit)
+        else:
+            add("Fechar", self._close_to_tray)
         return menu
 
     # ------------------------------------------------------------------
@@ -529,6 +543,8 @@ class TaskbarPlayerWindow(QWidget):
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason == QSystemTrayIcon.ActivationReason.Context:
             self._show_menu(QCursor.pos().x())
+        elif reason == QSystemTrayIcon.ActivationReason.Trigger:
+            self._reopen()
 
     def _show_menu(self, x: int) -> None:
         self._menu = self._build_menu()
@@ -803,7 +819,9 @@ class TaskbarPlayerWindow(QWidget):
 
     def _sync_visibility(self) -> None:
         self.setVisible(
-            self._has_slot and (self._media.has_media or not self.settings.hide_when_no_media)
+            self._has_slot
+            and not self._closed
+            and (self._media.has_media or not self.settings.hide_when_no_media)
         )
 
     def _on_taskbar_lost(self) -> None:
@@ -859,12 +877,33 @@ class TaskbarPlayerWindow(QWidget):
         self._flush_settings()
         self._sync_visibility()
 
+    def _close_to_tray(self) -> None:
+        if self._customizer is not None:
+            self._customizer.close()
+        self._closed = True
+        self._youtube_was_open = youtube_music_open()
+        take_show_request()  # one made while the player was open must not bring it back now
+        self._reopen_timer.start()
+        self._sync_visibility()
+
+    def _reopen(self) -> None:
+        self._closed = False
+        self._reopen_timer.stop()
+        self._sync_visibility()
+
+    def _watch_reopen(self) -> None:
+        """Come back when YouTube Music opens or the player is started again."""
+        was_open, self._youtube_was_open = self._youtube_was_open, youtube_music_open()
+        if take_show_request() or (self._youtube_was_open and not was_open):
+            self._reopen()
+
     def _quit(self) -> None:
         if self._save_timer.isActive():
             self._flush_settings()
         if self._customizer is not None:
             self._customizer.close()
         self._flyout_timer.stop()
+        self._reopen_timer.stop()
         self._anim_timer.stop()
         self._has_slot = False
         self._host.stop()  # Qt refuses to quit while a window is inside the taskbar
@@ -877,6 +916,7 @@ class TaskbarPlayerWindow(QWidget):
 def main() -> int:
     mutex = acquire_single_instance_mutex()
     if mutex is None:
+        ask_running_player_to_show()
         return 0
 
     QApplication.setHighDpiScaleFactorRoundingPolicy(

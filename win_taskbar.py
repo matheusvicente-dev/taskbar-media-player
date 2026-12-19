@@ -284,6 +284,19 @@ def acquire_single_instance_mutex(name: str = "Global\\TaskbarMediaPlayer_Single
     return handle
 
 
+# Set by a second player started while one is already running, maybe closed to the tray
+_show_event = kernel32.CreateEventW(None, False, False, "Global\\TaskbarMediaPlayer_Show")
+
+
+def ask_running_player_to_show() -> None:
+    kernel32.SetEvent(_show_event)
+
+
+def take_show_request() -> bool:
+    """True once for each request."""
+    return kernel32.WaitForSingleObject(_show_event, 0) == 0
+
+
 # ------------------------------------------------------------------
 # Clean Electron / YouTube Music window activation & launch helpers
 # ------------------------------------------------------------------
