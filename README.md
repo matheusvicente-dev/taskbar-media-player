@@ -15,15 +15,18 @@ git clone https://github.com/matheusvicente-dev/taskbar-media-player
 cd taskbar-media-player
 python -m venv .venv
 .venv\Scripts\pip install -r requirements.txt
-.venv\Scripts\pythonw main.py
+.venv\Scripts\pythonw launcher.py
 ```
 
 O `requirements.txt` instala tudo o que o player usa, incluindo o `comtypes`.
+
+Depois da primeira vez, o player sempre inicia com o Windows. Se você escolher "Sair", ele volta quando o YouTube Music abrir.
 
 Clique com o botão direito no player para mudar o lado, a largura e as outras opções. As preferências ficam em `settings.json`, criado na própria pasta.
 
 ## Arquivos
 
+- `launcher.py`: inicia o player com o Windows, depois de uma falha e quando o YouTube Music abre
 - `main.py`: o player, o menu e o painel de ajustes
 - `taskbar_host.py`: encaixa o player dentro da barra e desvia dos ícones
 - `win_taskbar.py`: encontra a barra de tarefas e abre o YouTube Music

@@ -148,6 +148,8 @@ user32.EnumWindows.argtypes = [WNDENUMPROC, wt.LPARAM]
 user32.EnumWindows.restype = wt.BOOL
 user32.ShowWindowAsync.argtypes = [wt.HWND, ctypes.c_int]
 user32.ShowWindowAsync.restype = wt.BOOL
+user32.SetFocus.argtypes = [wt.HWND]
+user32.SetFocus.restype = wt.HWND
 user32.SetForegroundWindow.argtypes = [wt.HWND]
 user32.SetForegroundWindow.restype = wt.BOOL
 user32.AllowSetForegroundWindow.argtypes = [wt.DWORD]
@@ -486,7 +488,7 @@ def find_app_main_window(exe_path: Path) -> Optional[tuple[int, int]]:
     return best_hwnd, best_pid
 
 
-def _is_foreground(pid: int) -> bool:
+def is_foreground(pid: int) -> bool:
     owner = wt.DWORD(0)
     user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), ctypes.byref(owner))
     return owner.value == pid
@@ -506,7 +508,7 @@ def activate_app_window(hwnd: int, pid: int) -> bool:
         user32.ShowWindowAsync(hwnd, SW_RESTORE)
         _wait_until(lambda: not user32.IsIconic(hwnd), 1.0)
     user32.SetForegroundWindow(hwnd)
-    return _wait_until(lambda: _is_foreground(pid), 0.5)
+    return _wait_until(lambda: is_foreground(pid), 0.5)
 
 
 def _tray_click_shows_window() -> bool:

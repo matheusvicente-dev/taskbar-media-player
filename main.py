@@ -1,18 +1,18 @@
 from __future__ import annotations
 
 import html
-import subprocess
 import sys
 import threading
 import time
 from types import SimpleNamespace
 from typing import Callable, Optional
 
-from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QAction,
     QBrush,
     QColor,
+    QCursor,
     QFont,
     QFontMetricsF,
     QIcon,
@@ -46,18 +46,14 @@ from config import (
     WIDTH_MAX,
     WIDTH_MIN,
     AppSettings,
-    get_launch_command,
     get_youtube_music_exe,
-    is_startup_enabled,
     read_taskbar_theme,
-    set_startup_enabled,
 )
 from media_controller import MediaController, MediaState
 from taskbar_host import TaskbarHost, TaskbarSlot
 from win_taskbar import (
     acquire_single_instance_mutex,
     get_default_youtube_music_shortcut,
-    kernel32,
     open_or_focus_app,
 )
 
@@ -67,6 +63,7 @@ MIN_TEXT_WIDTH = 56
 COVER_SIZE = 28
 COVER_X = (MIN_WIDTH - COVER_SIZE) // 2
 BUTTON_W, BUTTON_H = 28, 32
+FLYOUT_MARGIN = 12
 EDGE = 6  # buttons to the window's right edge
 GAP = 4
 
@@ -247,13 +244,15 @@ class CustomizerPopup(QWidget):
             None,
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.Tool,
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus,  # the focus is what keeps the taskbar open
         )
         self._player = player
         self.setWindowTitle("Personalizar player")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setFont(ui_font(14))
-        self.setFixedWidth(WIDTH_MAX + 32)
+        self.setFixedWidth(340)
 
         grid = QGridLayout(self)
         grid.setContentsMargins(16, 14, 16, 16)
@@ -261,10 +260,6 @@ class CustomizerPopup(QWidget):
         title = QLabel("Personalizar player")
         title.setFont(ui_font(14, QFont.Weight.DemiBold))
         grid.addWidget(title, 0, 0, 1, 2)
-        # The taskbar may be auto-hidden while this is open
-        self._preview = QLabel()
-        self._preview.setFixedHeight(48)
-        grid.addWidget(self._preview, 1, 0, 1, 2, Qt.AlignmentFlag.AlignHCenter)
 
         self._rows: dict[str, tuple[QSlider, QLabel]] = {}
         for key, label, lo, hi in (
@@ -312,30 +307,14 @@ class CustomizerPopup(QWidget):
             readout.setText(f"{value} px")
         self._lock_btn.setText("Destravar" if settings.layout_locked else "Travar")
         self._reset_btn.setEnabled(not settings.layout_locked)
-        self.refresh_preview()
-
-    def refresh_preview(self) -> None:
-        self._preview.setPixmap(self._player.grab())
 
     def _on_slider(self, key: str, value: int) -> None:
         self._player.apply_appearance(**{key: value})
         self._rows[key][1].setText(f"{value} px")
-        self.refresh_preview()
 
     def _on_reset(self) -> None:
         self._player.apply_appearance(width=DEFAULT_WIDTH, cover_radius=DEFAULT_COVER_RADIUS)
         self.sync()
-
-    def position_above_player(self) -> None:
-        self.adjustSize()
-        player = QRect(self._player.mapToGlobal(QPoint(0, 0)), self._player.size())
-        screen = QApplication.screenAt(player.center()) or QApplication.primaryScreen()
-        if screen is None:
-            return
-        area = screen.availableGeometry().adjusted(12, 12, -12, -12)
-        x = min(player.right(), area.right()) - self.width() + 1
-        y = min(player.top() - 12, area.bottom()) - self.height() + 1
-        self.move(max(area.left(), x), max(area.top(), y))
 
     def paintEvent(self, event) -> None:
         p = QPainter(self)
@@ -343,12 +322,6 @@ class CustomizerPopup(QWidget):
         p.setPen(QColor(self._player.theme.border_top))
         p.setBrush(QColor(self._player.theme.flyout))
         p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 8, 8)
-
-    def keyPressEvent(self, event: QKeyEvent) -> None:
-        if event.key() == Qt.Key.Key_Escape:
-            self.close()
-            return
-        super().keyPressEvent(event)
 
     def closeEvent(self, event) -> None:
         self.closed.emit()
@@ -372,7 +345,9 @@ class TaskbarPlayerWindow(QWidget):
         self._cover_scaled: Optional[QPixmap] = None
         self._indicator_w = 0.0
         self._last_anim_time = time.monotonic()
+        self._menu: Optional[QMenu] = None
         self._customizer: Optional[CustomizerPopup] = None
+        self._was_held = False
         self._has_slot = False
         self._on_screen = False
         self.relaunch = False
@@ -409,6 +384,7 @@ class TaskbarPlayerWindow(QWidget):
         self._build_ui()
         self._tray = QSystemTrayIcon(self)
         self._tray.setToolTip("Player da Barra de Tarefas")
+        self._tray.activated.connect(self._on_tray_activated)
         self._refresh_theme()
         self._tray.show()
         self._refresh_text()
@@ -419,6 +395,10 @@ class TaskbarPlayerWindow(QWidget):
         self._controller = MediaController(lambda s: self.media_updated.emit(s))
         self._controller.start()
 
+        self._flyout_timer = QTimer(self)
+        self._flyout_timer.setInterval(100)
+        self._flyout_timer.timeout.connect(self._watch_flyouts)
+
         self._theme_timer = QTimer(self)
         self._theme_timer.setInterval(2000)
         self._theme_timer.timeout.connect(self._refresh_theme)
@@ -428,6 +408,8 @@ class TaskbarPlayerWindow(QWidget):
         self._host.slot_changed.connect(self._on_slot_changed)
         self._host.on_screen_changed.connect(self._on_screen_changed)
         self._host.lost.connect(self._on_taskbar_lost)
+        for button in (self._prev_btn, self._play_btn, self._next_btn):
+            button.released.connect(self._host.release)
         self._host.start()
 
     def _build_ui(self) -> None:
@@ -495,7 +477,6 @@ class TaskbarPlayerWindow(QWidget):
         p.drawText(icon.rect(), Qt.AlignmentFlag.AlignCenter, NOTE)
         p.end()
         self._tray.setIcon(QIcon(icon))
-        self._refresh_tray_menu()
         if self._customizer is not None:
             self._customizer.sync()
         self.update()
@@ -507,8 +488,10 @@ class TaskbarPlayerWindow(QWidget):
             menu.windowFlags()
             | Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.NoDropShadowWindowHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus  # the taskbar must stay the active window
         )
         menu.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        menu.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         menu.setFont(ui_font(14))
         menu.setStyleSheet(flyout_css(self.theme))
 
@@ -532,16 +515,74 @@ class TaskbarPlayerWindow(QWidget):
         menu.addSeparator()
         add("Animar com a música", self._toggle_animated_waves, s.animated_waves)
         add("Ocultar quando não houver música", self._toggle_hide_idle, s.hide_when_no_media)
-        add("Iniciar com o Windows", self._toggle_startup, is_startup_enabled())
         menu.addSeparator()
         add("Sair", self._quit)
         return menu
 
-    def _refresh_tray_menu(self) -> None:
-        self._tray.setContextMenu(self._build_menu())
+    # ------------------------------------------------------------------
+    # Flyouts: menu and settings panel
+    # ------------------------------------------------------------------
 
     def contextMenuEvent(self, event) -> None:
-        self._build_menu().exec(event.globalPos())
+        self._show_menu(event.globalPos().x())
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason == QSystemTrayIcon.ActivationReason.Context:
+            self._show_menu(QCursor.pos().x())
+
+    def _show_menu(self, x: int) -> None:
+        self._menu = self._build_menu()
+        self._host.adopt(self._menu)
+        self._menu.popup(self._above_taskbar(self._menu.sizeHint(), x))
+        self._hold_taskbar()
+
+    def open_customizer(self) -> None:
+        if self._customizer is None:
+            self._customizer = CustomizerPopup(self)
+            self._customizer.closed.connect(self._flush_settings)
+            self._host.adopt(self._customizer)
+        panel = self._customizer
+        panel.sync()
+        panel.adjustSize()
+        right = self.mapToGlobal(QPoint(self.width(), 0)).x()
+        panel.move(self._above_taskbar(panel.size(), right - panel.width()))
+        panel.show()
+        panel.raise_()
+        self._hold_taskbar()
+
+    def _above_taskbar(self, size: QSize, x: int) -> QPoint:
+        # From the screen edge, not from our own position: the taskbar may still be sliding
+        screen = QApplication.primaryScreen().geometry()
+        area = screen.adjusted(FLYOUT_MARGIN, 0, -FLYOUT_MARGIN, -self.height() - FLYOUT_MARGIN)
+        return QPoint(
+            max(area.left(), min(x, area.right() + 1 - size.width())),
+            area.bottom() + 1 - size.height(),
+        )
+
+    def _hold_taskbar(self) -> None:
+        """Call it after showing a flyout: Qt makes it the active window, whatever its flags say."""
+        self._was_held = False
+        self._host.hold()
+        self._flyout_timer.start()
+
+    def _watch_flyouts(self) -> None:
+        """Like the native ones, close when another window becomes active; then let the taskbar go."""
+        flyouts = [f for f in (self._menu, self._customizer) if f is not None and f.isVisible()]
+        if not flyouts:
+            self._flyout_timer.stop()
+            self._host.release()
+        elif self._host.held():
+            self._was_held = True
+        elif self._was_held:
+            for flyout in flyouts:
+                flyout.close()
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        # The panel never has the focus, so its Esc arrives here
+        if event.key() == Qt.Key.Key_Escape and self._customizer is not None:
+            self._customizer.close()
+            return
+        super().keyPressEvent(event)
 
     def enterEvent(self, event) -> None:
         self._hovered = True
@@ -589,20 +630,8 @@ class TaskbarPlayerWindow(QWidget):
     def set_layout_locked(self, locked: bool) -> None:
         self.settings.layout_locked = bool(locked)
         self._flush_settings()
-        self._refresh_tray_menu()
         if self._customizer is not None:
             self._customizer.sync()
-
-    def open_customizer(self) -> None:
-        if self._customizer is None:
-            self._customizer = CustomizerPopup(self)
-            self._customizer.closed.connect(self._flush_settings)
-
-        self._customizer.sync()
-        self._customizer.position_above_player()
-        self._customizer.show()
-        self._customizer.raise_()
-        self._customizer.activateWindow()
 
     # ------------------------------------------------------------------
     # Animation: running indicator and hovered marquee
@@ -767,8 +796,6 @@ class TaskbarPlayerWindow(QWidget):
     def _on_slot_changed(self, slot: Optional[TaskbarSlot]) -> None:
         self._has_slot = slot is not None
         self._sync_visibility()
-        if self._customizer is not None:
-            self._customizer.refresh_preview()
 
     def _on_screen_changed(self, on_screen: bool) -> None:
         self._on_screen = on_screen
@@ -780,7 +807,7 @@ class TaskbarPlayerWindow(QWidget):
         )
 
     def _on_taskbar_lost(self) -> None:
-        # Explorer restarted and took our window with it: start over in a new process
+        # Explorer restarted and took our window with it: the launcher starts a new process
         self.relaunch = True
         self._quit()
 
@@ -820,32 +847,24 @@ class TaskbarPlayerWindow(QWidget):
     def _toggle_side(self) -> None:
         self.settings.side = "left" if self.settings.side == "right" else "right"
         self._flush_settings()
-        self._refresh_tray_menu()
         self._host.configure(self.settings.side, self.settings.width)
 
     def _toggle_animated_waves(self, checked: bool) -> None:
         self.settings.animated_waves = checked
         self._flush_settings()
-        self._refresh_tray_menu()
         self._sync_anim_timer()
 
     def _toggle_hide_idle(self, checked: bool) -> None:
         self.settings.hide_when_no_media = checked
         self._flush_settings()
-        self._refresh_tray_menu()
         self._sync_visibility()
-
-    def _toggle_startup(self, checked: bool) -> None:
-        self.settings.start_with_windows = checked
-        set_startup_enabled(checked)
-        self._flush_settings()
-        self._refresh_tray_menu()
 
     def _quit(self) -> None:
         if self._save_timer.isActive():
             self._flush_settings()
         if self._customizer is not None:
             self._customizer.close()
+        self._flyout_timer.stop()
         self._anim_timer.stop()
         self._has_slot = False
         self._host.stop()  # Qt refuses to quit while a window is inside the taskbar
@@ -868,15 +887,10 @@ def main() -> int:
 
     settings = AppSettings.load()
     settings.save()
-    if settings.start_with_windows:
-        set_startup_enabled(True)  # also corrects the path after the folder moved
 
     window = TaskbarPlayerWindow(settings)
     code = app.exec()
-    if window.relaunch:
-        kernel32.CloseHandle(mutex)
-        subprocess.Popen(get_launch_command())
-    return code
+    return 1 if window.relaunch else code
 
 
 if __name__ == "__main__":

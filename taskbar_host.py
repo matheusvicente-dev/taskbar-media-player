@@ -6,6 +6,7 @@ runs in the watcher thread, never in the UI thread.
 """
 from __future__ import annotations
 
+import os
 import sys
 import threading
 import time
@@ -18,15 +19,18 @@ from PyQt6.QtGui import QRegion, QWindow
 from PyQt6.QtWidgets import QWidget
 
 from win_taskbar import (
+    GWL_STYLE,
     SWP_NOACTIVATE,
     SWP_NOMOVE,
     SWP_NOSIZE,
     TaskbarGeometry,
     get_taskbar_geometry,
+    is_foreground,
     user32,
 )
 
 TASKBAR_CLASS = "Shell_TrayWnd"
+HIDDEN_ICONS_CLASS = "TopLevelWindowForOverflowXamlIsland"
 # XAML island with every icon. Its HWND is hidden while the taskbar is auto-hidden, and reading from
 # it (not from Shell_TrayWnd) keeps UI Automation from calling back into our own embedded window.
 ICONS_CLASS = "Windows.UI.Composition.DesktopWindowContentBridge"
@@ -40,6 +44,8 @@ UIA_TIMEOUT_MS = 1000
 
 HWND_TOP = 0
 GW_HWNDPREV = 3
+WS_POPUP = 0x80000000
+WS_CHILD = 0x40000000
 SWP_ASYNCWINDOWPOS = 0x4000
 
 UIA_BOUNDING_RECTANGLE = 30001
@@ -195,6 +201,7 @@ class TaskbarHost(QObject):
         self._minimum = minimum
         self._hwnd = 0  # kept because winId() would create a new window once Explorer destroyed ours
         self._taskbar: Optional[QWindow] = None
+        self._last_active = 0  # the window the user was in before touching the taskbar
         self._wake = threading.Event()
         self._stopped = threading.Event()
         self._retry = QTimer(self)
@@ -210,6 +217,10 @@ class TaskbarHost(QObject):
             self._retry.start()
             return
         self._hwnd = int(self._window.winId())
+        # Already a child when it gets its parent: a popup would become the active window right there,
+        # and from then on every click on the player would take the focus from the user's window.
+        style = user32.GetWindowLongPtrW(self._hwnd, GWL_STYLE)
+        user32.SetWindowLongPtrW(self._hwnd, GWL_STYLE, style & ~WS_POPUP | WS_CHILD)
         self._taskbar = QWindow.fromWinId(taskbar)
         self._window.windowHandle().setParent(self._taskbar)
         self._stopped = threading.Event()
@@ -225,6 +236,7 @@ class TaskbarHost(QObject):
 
         Does not join the watcher, which may be waiting for Explorer.
         """
+        self.release()
         self._retry.stop()
         self._stopped.set()
         self._wake.set()
@@ -232,6 +244,30 @@ class TaskbarHost(QObject):
             self._window.hide()
             self._window.windowHandle().setParent(None)
             self._taskbar = None
+
+    def held(self) -> bool:
+        return self._taskbar is not None and user32.GetForegroundWindow() == int(
+            self._taskbar.winId()
+        )
+
+    def adopt(self, flyout: QWidget) -> None:
+        """Make the taskbar own this window, so the focus goes back to it when the window closes.
+
+        Otherwise Windows picks the window behind, and refuses when we ask for the focus again.
+        """
+        flyout.winId()
+        flyout.windowHandle().setTransientParent(self._taskbar)
+
+    def hold(self) -> None:
+        """Keep an auto-hidden taskbar on screen. It only stays while it is the active window itself."""
+        if self._taskbar is not None:
+            user32.SetForegroundWindow(int(self._taskbar.winId()))
+            user32.SetFocus(self._hwnd)  # so the keyboard reaches our menu
+
+    def release(self) -> None:
+        """Give the focus back. A click on the player leaves Windows with no active window at all."""
+        if self.held() or not user32.GetForegroundWindow():
+            user32.SetForegroundWindow(self._last_active)
 
     def configure(self, side: str, width: int) -> None:
         self._wanted = (side, width)
@@ -276,6 +312,10 @@ class TaskbarHost(QObject):
                 return
 
             now = time.monotonic()
+            active = user32.GetForegroundWindow()
+            shell = (None, taskbar, user32.FindWindowW(HIDDEN_ICONS_CLASS, None))
+            if active not in shell and not is_foreground(os.getpid()):
+                self._last_active = active
             island = user32.FindWindowExW(taskbar, None, ICONS_CLASS, None)
             seen = get_taskbar_geometry() if island and user32.IsWindowVisible(island) else None
             if on_screen != (seen is not None and seen.visible):

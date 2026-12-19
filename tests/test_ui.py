@@ -10,6 +10,7 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from PyQt6.QtCore import QRect, QSize
 from PyQt6.QtTest import QSignalSpy
 from PyQt6.QtWidgets import QApplication
 
@@ -55,15 +56,15 @@ class SettingsTest(TempSettings):
         s = AppSettings.load()
         self.assertEqual((s.width, s.cover_radius), (240, 4))
         self.assertEqual(
-            (s.side, s.layout_locked, s.animated_waves, s.hide_when_no_media, s.start_with_windows),
-            ("left", True, False, True, False),
+            (s.side, s.layout_locked, s.animated_waves, s.hide_when_no_media),
+            ("left", True, False, True),
         )
 
         s.width, s.cover_radius = 300, 9
         s.save()
         saved = json.loads(self.path.read_text(encoding="utf-8"))
         self.assertEqual(saved["design_version"], 3)
-        self.assertFalse({"pill_radius", "bg_opacity", "height", "offset_x"} & set(saved))
+        self.assertFalse({"pill_radius", "bg_opacity", "height", "offset_x", "start_with_windows"} & set(saved))
         again = AppSettings.load()
         self.assertEqual((again.width, again.cover_radius), (300, 9))
 
@@ -92,6 +93,31 @@ class PlayerTest(TempSettings):
         self.assertFalse(self.player.isHidden())
         self.player._on_slot_changed(None)
         self.assertTrue(self.player.isHidden())
+
+    def test_flyouts_stay_above_the_taskbar_and_inside_the_screen(self):
+        screen = QApplication.primaryScreen().geometry()
+        for x in (-500, 300, 5000):
+            place = QRect(self.player._above_taskbar(QSize(340, 250), x), QSize(340, 250))
+            self.assertTrue(screen.contains(place), x)
+            self.assertLess(place.bottom(), screen.bottom() - self.player.height())
+
+    def test_panel_holds_the_taskbar_until_another_window_is_active(self):
+        host = self.player._host
+        self.player.open_customizer()
+        host.hold.assert_called_once_with()
+        host.held.return_value = False  # Windows has not switched yet
+        self.player._watch_flyouts()
+        self.assertTrue(self.player._customizer.isVisible())
+        host.held.return_value = True
+        self.player._watch_flyouts()
+        self.assertTrue(self.player._customizer.isVisible())
+        host.release.assert_not_called()
+        host.held.return_value = False
+        self.player._watch_flyouts()
+        self.assertFalse(self.player._customizer.isVisible())
+        self.player._watch_flyouts()
+        host.release.assert_called_once_with()
+        self.assertFalse(self.player._flyout_timer.isActive())
 
     def test_no_animation_while_the_taskbar_is_hidden(self):
         self.player._on_slot_changed(mock.sentinel.slot)

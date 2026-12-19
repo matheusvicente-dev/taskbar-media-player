@@ -64,7 +64,7 @@ class FakeApp:
             launch_app_clean=self.launch,
             _app_age=self.age,
             _show_from_tray=self.click_tray,
-            _is_foreground=lambda pid: self.focus_works,
+            is_foreground=lambda pid: self.focus_works,
         ):
             return win_taskbar.open_or_focus_app(EXE)
 

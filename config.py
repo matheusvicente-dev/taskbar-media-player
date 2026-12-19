@@ -33,7 +33,6 @@ class AppSettings:
     layout_locked: bool = False
     animated_waves: bool = True
     hide_when_no_media: bool = False
-    start_with_windows: bool = True
     design_version: int = DESIGN_VERSION
 
     def __post_init__(self) -> None:
@@ -48,7 +47,6 @@ class AppSettings:
         self.layout_locked = bool(self.layout_locked)
         self.animated_waves = bool(self.animated_waves)
         self.hide_when_no_media = bool(self.hide_when_no_media)
-        self.start_with_windows = bool(self.start_with_windows)
 
     @classmethod
     def load(cls) -> "AppSettings":
@@ -78,25 +76,13 @@ def get_launch_command() -> str:
     pythonw = APP_DIR / ".venv" / "Scripts" / "pythonw.exe"
     if not pythonw.exists():
         pythonw = Path(sys.executable).with_name("pythonw.exe")
-    main_py = APP_DIR / "main.py"
-    return f'"{pythonw}" "{main_py}"'
+    return f'"{pythonw}" "{APP_DIR / "launcher.py"}"'
 
 
-def set_startup_enabled(enabled: bool) -> bool:
-    try:
-        with winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE
-        ) as key:
-            if enabled:
-                winreg.SetValueEx(key, RUN_VALUE_NAME, 0, winreg.REG_SZ, get_launch_command())
-            else:
-                try:
-                    winreg.DeleteValue(key, RUN_VALUE_NAME)
-                except FileNotFoundError:
-                    pass
-        return True
-    except Exception:
-        return False
+def enable_startup() -> None:
+    """Start with Windows. Runs every time, which also corrects the path after the folder moved."""
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE) as key:
+        winreg.SetValueEx(key, RUN_VALUE_NAME, 0, winreg.REG_SZ, get_launch_command())
 
 
 def _read_hkcu(path: str, name: str) -> object:
@@ -105,10 +91,6 @@ def _read_hkcu(path: str, name: str) -> object:
             return winreg.QueryValueEx(key, name)[0]
     except OSError:
         return None
-
-
-def is_startup_enabled() -> bool:
-    return bool(_read_hkcu(RUN_KEY_PATH, RUN_VALUE_NAME))
 
 
 def read_taskbar_theme() -> tuple[bool, str]:
