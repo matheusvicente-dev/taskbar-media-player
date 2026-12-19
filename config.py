@@ -12,10 +12,9 @@ SETTINGS_PATH = APP_DIR / "settings.json"
 RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE_NAME = "TaskbarMediaPlayer"
 
-WIDTH_MIN, WIDTH_MAX, DEFAULT_WIDTH = 156, 300, 190
-PILL_RADIUS_MIN, PILL_RADIUS_MAX, DEFAULT_PILL_RADIUS = 4, 19, 13
-COVER_RADIUS_MIN, COVER_RADIUS_MAX, DEFAULT_COVER_RADIUS = 0, 13, 7
-BG_OPACITY_MIN, BG_OPACITY_MAX, DEFAULT_BG_OPACITY = 30, 200, 76
+WIDTH_MIN, WIDTH_MAX, DEFAULT_WIDTH = 120, 360, 240
+COVER_RADIUS_MIN, COVER_RADIUS_MAX, DEFAULT_COVER_RADIUS = 0, 14, 4
+DESIGN_VERSION = 3
 
 
 def _clamp_int(value: object, lo: int, hi: int, default: int) -> int:
@@ -30,16 +29,12 @@ def _clamp_int(value: object, lo: int, hi: int, default: int) -> int:
 class AppSettings:
     side: str = "right"  # "right" or "left"
     width: int = DEFAULT_WIDTH
-    height: int = 38
-    pill_radius: int = DEFAULT_PILL_RADIUS
     cover_radius: int = DEFAULT_COVER_RADIUS
-    offset_x: int = 10
-    bg_opacity: int = DEFAULT_BG_OPACITY  # 30..200 (translucent Liquid Glass default)
     layout_locked: bool = False
     animated_waves: bool = True
     hide_when_no_media: bool = False
     start_with_windows: bool = True
-    design_version: int = 2
+    design_version: int = DESIGN_VERSION
 
     def __post_init__(self) -> None:
         self.clamp()
@@ -47,22 +42,13 @@ class AppSettings:
     def clamp(self) -> None:
         self.side = "left" if self.side == "left" else "right"
         self.width = _clamp_int(self.width, WIDTH_MIN, WIDTH_MAX, DEFAULT_WIDTH)
-        self.height = _clamp_int(self.height, 30, 48, 38)
-        self.pill_radius = _clamp_int(
-            self.pill_radius, PILL_RADIUS_MIN, PILL_RADIUS_MAX, DEFAULT_PILL_RADIUS
-        )
         self.cover_radius = _clamp_int(
             self.cover_radius, COVER_RADIUS_MIN, COVER_RADIUS_MAX, DEFAULT_COVER_RADIUS
-        )
-        self.offset_x = _clamp_int(self.offset_x, 0, 120, 10)
-        self.bg_opacity = _clamp_int(
-            self.bg_opacity, BG_OPACITY_MIN, BG_OPACITY_MAX, DEFAULT_BG_OPACITY
         )
         self.layout_locked = bool(self.layout_locked)
         self.animated_waves = bool(self.animated_waves)
         self.hide_when_no_media = bool(self.hide_when_no_media)
         self.start_with_windows = bool(self.start_with_windows)
-        self.design_version = _clamp_int(self.design_version, 1, 99, 2)
 
     @classmethod
     def load(cls) -> "AppSettings":
@@ -70,15 +56,11 @@ class AppSettings:
             try:
                 data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
                 valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
-                prev_version = int(data.get("design_version", 1))
-                # Migrate legacy v1 wide widths (296/236) and opaque defaults once;
-                # never overwrite user customizations once design_version >= 2.
-                if prev_version < 2:
-                    if valid.get("width") in (296, 236):
-                        valid["width"] = DEFAULT_WIDTH
-                    if valid.get("bg_opacity") in (140, 145, 162):
-                        valid["bg_opacity"] = DEFAULT_BG_OPACITY
-                    valid["design_version"] = 2
+                # Sizes from older designs make no sense in this one: back to the defaults, once
+                if int(data.get("design_version", 1)) < DESIGN_VERSION:
+                    valid.pop("width", None)
+                    valid.pop("cover_radius", None)
+                    valid["design_version"] = DESIGN_VERSION
                 return cls(**valid)
             except Exception:
                 pass
@@ -117,17 +99,27 @@ def set_startup_enabled(enabled: bool) -> bool:
         return False
 
 
-def is_startup_enabled() -> bool:
+def _read_hkcu(path: str, name: str) -> object:
     try:
-        with winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_READ
-        ) as key:
-            val, _ = winreg.QueryValueEx(key, RUN_VALUE_NAME)
-            return bool(val)
-    except FileNotFoundError:
-        return False
-    except Exception:
-        return False
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
+            return winreg.QueryValueEx(key, name)[0]
+    except OSError:
+        return None
+
+
+def is_startup_enabled() -> bool:
+    return bool(_read_hkcu(RUN_KEY_PATH, RUN_VALUE_NAME))
+
+
+def read_taskbar_theme() -> tuple[bool, str]:
+    """(is the taskbar light?, accent color of its running indicator)."""
+    windows = r"Software\Microsoft\Windows\CurrentVersion"
+    light = bool(_read_hkcu(windows + r"\Themes\Personalize", "SystemUsesLightTheme"))
+    palette = _read_hkcu(windows + r"\Explorer\Accent", "AccentPalette")
+    if not isinstance(palette, bytes) or len(palette) < 20:
+        return light, "#005fb8" if light else "#60cdff"
+    start = 16 if light else 4  # RGBA quads, lightest first
+    return light, "#" + palette[start : start + 3].hex()
 
 
 def get_youtube_music_exe() -> Path | None:

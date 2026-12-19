@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
+import json
 import os
 import subprocess
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 user32 = ctypes.windll.user32
 shell32 = ctypes.windll.shell32
@@ -19,37 +22,23 @@ WS_SYSMENU = 0x00080000
 WS_THICKFRAME = 0x00040000
 WS_MINIMIZEBOX = 0x00020000
 WS_EX_TOOLWINDOW = 0x00000080
-WS_EX_NOACTIVATE = 0x08000000
-WS_EX_APPWINDOW = 0x00040000
 
 GW_OWNER = 4
 
-HWND_TOPMOST = -1
 SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
-SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
-SWP_FRAMECHANGED = 0x0020
-SWP_SHOWWINDOW = 0x0040
-SWP_NOOWNERZORDER = 0x0200
 
 SW_SHOWNORMAL = 1
-SW_SHOWMAXIMIZED = 3
-SW_SHOW = 5
 SW_RESTORE = 9
 
 ASFW_ANY = 0xFFFFFFFF
 
-RDW_INVALIDATE = 0x0001
-RDW_ERASE = 0x0004
-RDW_ALLCHILDREN = 0x0080
-RDW_UPDATENOW = 0x0100
-RDW_FRAME = 0x0400
+WM_LBUTTONDOWN = 0x0201
+SMTO_ABORTIFHUNG = 0x0002
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
-SM_CXSCREEN = 0
-SM_CYSCREEN = 1
 
 ABM_GETSTATE = 0x00000004
 ABS_AUTOHIDE = 0x00000001
@@ -58,7 +47,6 @@ MONITOR_DEFAULTTOPRIMARY = 1
 
 DETACHED_PROCESS = 0x00000008
 CREATE_NEW_PROCESS_GROUP = 0x00000200
-CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 STARTF_USESHOWWINDOW = 0x00000001
 
 
@@ -152,29 +140,31 @@ user32.IsWindowVisible.argtypes = [wt.HWND]
 user32.IsWindowVisible.restype = wt.BOOL
 user32.IsIconic.argtypes = [wt.HWND]
 user32.IsIconic.restype = wt.BOOL
-user32.IsZoomed.argtypes = [wt.HWND]
-user32.IsZoomed.restype = wt.BOOL
 user32.GetWindow.argtypes = [wt.HWND, wt.UINT]
 user32.GetWindow.restype = wt.HWND
 user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
 user32.GetWindowThreadProcessId.restype = wt.DWORD
 user32.EnumWindows.argtypes = [WNDENUMPROC, wt.LPARAM]
 user32.EnumWindows.restype = wt.BOOL
-user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
-user32.ShowWindow.restype = wt.BOOL
+user32.ShowWindowAsync.argtypes = [wt.HWND, ctypes.c_int]
+user32.ShowWindowAsync.restype = wt.BOOL
 user32.SetForegroundWindow.argtypes = [wt.HWND]
 user32.SetForegroundWindow.restype = wt.BOOL
-user32.BringWindowToTop.argtypes = [wt.HWND]
-user32.BringWindowToTop.restype = wt.BOOL
 user32.AllowSetForegroundWindow.argtypes = [wt.DWORD]
 user32.AllowSetForegroundWindow.restype = wt.BOOL
-user32.AttachThreadInput.argtypes = [wt.DWORD, wt.DWORD, wt.BOOL]
-user32.AttachThreadInput.restype = wt.BOOL
-user32.RedrawWindow.argtypes = [wt.HWND, ctypes.c_void_p, ctypes.c_void_p, wt.UINT]
-user32.RedrawWindow.restype = wt.BOOL
+user32.IsHungAppWindow.argtypes = [wt.HWND]
+user32.IsHungAppWindow.restype = wt.BOOL
+user32.SendMessageTimeoutW.argtypes = [
+    wt.HWND,
+    wt.UINT,
+    wt.WPARAM,
+    wt.LPARAM,
+    wt.UINT,
+    wt.UINT,
+    ctypes.c_void_p,
+]
+user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
 
-kernel32.GetCurrentThreadId.argtypes = []
-kernel32.GetCurrentThreadId.restype = wt.DWORD
 kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
 kernel32.OpenProcess.restype = wt.HANDLE
 kernel32.CloseHandle.argtypes = [wt.HANDLE]
@@ -186,6 +176,10 @@ kernel32.QueryFullProcessImageNameW.argtypes = [
     ctypes.POINTER(wt.DWORD),
 ]
 kernel32.QueryFullProcessImageNameW.restype = wt.BOOL
+kernel32.K32EnumProcesses.argtypes = [ctypes.POINTER(wt.DWORD), wt.DWORD, ctypes.POINTER(wt.DWORD)]
+kernel32.K32EnumProcesses.restype = wt.BOOL
+kernel32.GetProcessTimes.argtypes = [wt.HANDLE] + [ctypes.POINTER(wt.FILETIME)] * 4
+kernel32.GetProcessTimes.restype = wt.BOOL
 
 
 @dataclass
@@ -196,25 +190,6 @@ class TaskbarGeometry:
     monitor_rect: RECT
     scale: float
     is_autohide: bool
-
-
-def apply_noactivate_toolwindow(hwnd: int) -> None:
-    ex_style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
-    ex_style |= WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
-    ex_style &= ~WS_EX_APPWINDOW
-    user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style)
-
-
-def move_window_topmost_physical(hwnd: int, x: int, y: int, w: int, h: int) -> None:
-    user32.SetWindowPos(
-        hwnd,
-        HWND_TOPMOST,
-        int(x),
-        int(y),
-        int(w),
-        int(h),
-        SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-    )
 
 
 def _is_taskbar_autohide() -> bool:
@@ -311,6 +286,16 @@ def acquire_single_instance_mutex(name: str = "Global\\TaskbarMediaPlayer_Single
 # Clean Electron / YouTube Music window activation & launch helpers
 # ------------------------------------------------------------------
 
+# A hidden window younger than this is still starting, not sitting in the tray
+STARTUP_WAIT_S = 15.0
+
+# From Electron's notify_icon_host.cc; message and icon id checked against Electron 45
+_TRAY_HOST_CLASS = "Electron_NotifyIconHostWindow"
+_TRAY_ICON_MESSAGE = 0x8001
+_TRAY_ICON_ID = 3
+
+_open_lock = threading.Lock()
+
 _DIRTY_ENV_PREFIXES = (
     "QT_",
     "QML_",
@@ -377,6 +362,45 @@ def _get_process_image_path(pid: int) -> str:
         kernel32.CloseHandle(handle)
 
 
+def _is_app_process(pid: int, exe_path: Path) -> bool:
+    return Path(_get_process_image_path(pid)).name.lower() == exe_path.name.lower()
+
+
+def _process_age(pid: int) -> float:
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        return 0.0
+    try:
+        created, unused = wt.FILETIME(), wt.FILETIME()
+        if not kernel32.GetProcessTimes(
+            handle, ctypes.byref(created), ctypes.byref(unused), ctypes.byref(unused), ctypes.byref(unused)
+        ):
+            return 0.0
+        # FILETIME counts 100 ns units since 1601
+        created_ts = ((created.dwHighDateTime << 32) + created.dwLowDateTime) / 1e7 - 11644473600
+        return max(0.0, time.time() - created_ts)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _app_age(exe_path: Path) -> Optional[float]:
+    """Seconds since the app's oldest process started, or None when it is not running."""
+    pids = (wt.DWORD * 8192)()
+    size = wt.DWORD(0)
+    kernel32.K32EnumProcesses(pids, ctypes.sizeof(pids), ctypes.byref(size))
+    running = pids[: size.value // ctypes.sizeof(wt.DWORD)]
+    return max((_process_age(pid) for pid in running if _is_app_process(pid, exe_path)), default=None)
+
+
+def _wait_until(condition: Callable[[], bool], timeout: float, interval: float = 0.01) -> bool:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(interval)
+    return True
+
+
 def _get_window_title(hwnd: int) -> str:
     length = user32.GetWindowTextLengthW(hwnd)
     if length <= 0:
@@ -388,8 +412,6 @@ def _get_window_title(hwnd: int) -> str:
 
 def find_app_main_window(exe_path: Path) -> Optional[tuple[int, int]]:
     """Find the main top-level BrowserWindow (visible, minimized, or hidden in tray) for exe_path."""
-    target_full = str(exe_path.resolve()).lower()
-    target_name = exe_path.name.lower()
     pid_cache: dict[int, bool] = {}
     candidates: list[tuple[int, int, int]] = []  # (score, hwnd, pid)
 
@@ -404,8 +426,7 @@ def find_app_main_window(exe_path: Path) -> Optional[tuple[int, int]]:
 
         matched = pid_cache.get(pid_int)
         if matched is None:
-            img = _get_process_image_path(pid_int).lower()
-            matched = bool(img) and (img == target_full or Path(img).name.lower() == target_name)
+            matched = _is_app_process(pid_int, exe_path)
             pid_cache[pid_int] = matched
         if not matched:
             return True
@@ -414,8 +435,10 @@ def find_app_main_window(exe_path: Path) -> Optional[tuple[int, int]]:
         if user32.GetWindow(hwnd, GW_OWNER):
             return True
 
+        # Electron also owns a hidden, framed, full-size helper window (Chrome_WidgetWin_0)
         user32.GetClassNameW(hwnd, cls_buf, len(cls_buf))
-        cls_name = cls_buf.value
+        if cls_buf.value != "Chrome_WidgetWin_1":
+            return True
 
         style = int(user32.GetWindowLongPtrW(hwnd, GWL_STYLE))
         ex_style = int(user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE))
@@ -444,8 +467,6 @@ def find_app_main_window(exe_path: Path) -> Optional[tuple[int, int]]:
             return True
 
         score = 0
-        if cls_name == "Chrome_WidgetWin_1":
-            score += 50
         if user32.IsWindowVisible(hwnd):
             score += 20
         title = _get_window_title(hwnd)
@@ -465,47 +486,60 @@ def find_app_main_window(exe_path: Path) -> Optional[tuple[int, int]]:
     return best_hwnd, best_pid
 
 
-def activate_app_window(hwnd: int, pid: int) -> bool:
-    """Bring an ALREADY-VISIBLE (or taskbar-minimized) app window to the foreground.
+def _is_foreground(pid: int) -> bool:
+    owner = wt.DWORD(0)
+    user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), ctypes.byref(owner))
+    return owner.value == pid
 
-    NEVER calls ShowWindow(SW_SHOW) on a tray-hidden Electron window (IsWindowVisible == False):
-    in Electron, mainWindow.hide() suspends Chromium WebContents, so externally unhiding the Win32
-    HWND reveals a solid black #000 surface without running Electron's BrowserWindow::Show().
+
+def activate_app_window(hwnd: int, pid: int) -> bool:
+    """Bring an ALREADY-VISIBLE (or taskbar-minimized) app window to the foreground; True once it is there.
+
+    NEVER shows a tray-hidden Electron window (IsWindowVisible == False): in Electron,
+    mainWindow.hide() suspends Chromium WebContents, so externally unhiding the Win32 HWND
+    reveals a solid black #000 surface without running Electron's BrowserWindow::Show().
     """
     if not user32.IsWindowVisible(hwnd):
         return False
+    if user32.IsIconic(hwnd):
+        # Async: ShowWindow would block on an app that is not responding
+        user32.ShowWindowAsync(hwnd, SW_RESTORE)
+        _wait_until(lambda: not user32.IsIconic(hwnd), 1.0)
+    user32.SetForegroundWindow(hwnd)
+    return _wait_until(lambda: _is_foreground(pid), 0.5)
 
-    was_iconic = bool(user32.IsIconic(hwnd))
-    user32.AllowSetForegroundWindow(int(pid))
-    user32.AllowSetForegroundWindow(ASFW_ANY)
 
-    if was_iconic:
-        user32.ShowWindow(hwnd, SW_RESTORE)
-
-    # Reliably grant foreground focus even when called from a WS_EX_NOACTIVATE taskbar tool window
-    fg_hwnd = user32.GetForegroundWindow()
-    cur_tid = int(kernel32.GetCurrentThreadId())
-    fg_tid = int(user32.GetWindowThreadProcessId(fg_hwnd, None)) if fg_hwnd else 0
-    target_tid = int(user32.GetWindowThreadProcessId(hwnd, None))
-
-    attached_fg = False
-    attached_target = False
+def _tray_click_shows_window() -> bool:
+    """False when the app plays/pauses on tray click, or when its config cannot tell."""
     try:
-        if fg_tid and fg_tid != cur_tid:
-            attached_fg = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
-        if target_tid and target_tid != cur_tid:
-            attached_target = bool(user32.AttachThreadInput(cur_tid, target_tid, True))
-        user32.BringWindowToTop(hwnd)
-        user32.SetForegroundWindow(hwnd)
-    finally:
-        if attached_target:
-            user32.AttachThreadInput(cur_tid, target_tid, False)
-        if attached_fg:
-            user32.AttachThreadInput(cur_tid, fg_tid, False)
+        config = Path(os.environ["APPDATA"]) / "YouTube Music" / "config.json"
+        return not json.loads(config.read_text(encoding="utf-8"))["options"].get("trayClickPlayPause")
+    except Exception:
+        return False
 
-    redraw_flags = RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW
-    user32.RedrawWindow(hwnd, None, None, redraw_flags)
-    return bool(user32.IsWindowVisible(hwnd))
+
+def _show_from_tray(hwnd: int, pid: int) -> bool:
+    """Click the app's tray icon, so Electron runs its own BrowserWindow::Show().
+
+    The click is a toggle: only for a hidden window.
+    """
+    if not _tray_click_shows_window():
+        return False
+    host = None
+    owner = wt.DWORD(0)
+    while owner.value != pid:
+        host = user32.FindWindowExW(None, host, _TRAY_HOST_CLASS, None)
+        if not host:
+            return False
+        user32.GetWindowThreadProcessId(host, ctypes.byref(owner))
+
+    user32.AllowSetForegroundWindow(int(pid))
+    # Sent, not posted: a posted click could run after a second instance showed the window, and hide it
+    return bool(
+        user32.SendMessageTimeoutW(
+            host, _TRAY_ICON_MESSAGE, _TRAY_ICON_ID, WM_LBUTTONDOWN, SMTO_ABORTIFHUNG, 2000, None
+        )
+    ) and _wait_until(lambda: bool(user32.IsWindowVisible(hwnd)), 1.0)
 
 
 def get_default_youtube_music_shortcut() -> Optional[Path]:
@@ -519,8 +553,8 @@ def get_default_youtube_music_shortcut() -> Optional[Path]:
 def launch_app_clean(exe_path: Path, shortcut_path: Optional[Path] = None) -> bool:
     """Launch app cleanly (sanitized env, detached, SW_SHOWNORMAL, foreground allowed).
 
-    When Electron is already running hidden in the tray, this immediately triggers Electron's
-    own `second-instance` handler (`$.show(); $.focus()`), cleanly resuming Chromium WebContents.
+    When Electron is already running hidden in the tray, this triggers Electron's own
+    `second-instance` handler (`$.show(); $.focus()`), cleanly resuming Chromium WebContents.
     When not running, this cold-starts with zero PyQt6/Qt6/venv/IDE PATH or env pollution.
     """
     clean_env = build_clean_launch_env()
@@ -566,28 +600,63 @@ def launch_app_clean(exe_path: Path, shortcut_path: Optional[Path] = None) -> bo
 
 
 def open_or_focus_app(exe_path: Path, shortcut_path: Optional[Path] = None) -> str:
-    """Open or bring an Electron/desktop app to foreground cleanly across all 3 window states.
+    """Open the app or bring it to the foreground, and wait until it is there (blocks: call from a worker).
 
-    - State 1 (already visible on screen or minimized to taskbar): bring to foreground via Win32.
-    - State 2 (hidden in system tray, IsWindowVisible == False): NEVER call Win32 ShowWindow;
-      trigger Electron's own `second-instance` handler via clean detached launch + ASFW_ANY.
-    - State 3 (not running): cold-launch cleanly with sanitized environment.
+    - Visible or minimized: bring to foreground via Win32.
+    - Still starting: wait for the window that is coming, never start another process.
+    - Hidden in the tray: click its tray icon; if that fails, launch a second instance.
+    - Not running: cold-launch cleanly with sanitized environment.
     """
-    found = find_app_main_window(exe_path)
-    if found is not None:
-        hwnd, pid = found
-        if user32.IsWindowVisible(hwnd):
-            was_iconic = bool(user32.IsIconic(hwnd))
-            if activate_app_window(hwnd, pid):
-                return "restored_iconic" if was_iconic else "focused"
-        else:
-            # Hidden in tray: grant foreground permission to existing Electron PID & trigger second-instance
-            user32.AllowSetForegroundWindow(int(pid))
-            user32.AllowSetForegroundWindow(ASFW_ANY)
-            if launch_app_clean(exe_path, shortcut_path=shortcut_path):
-                return "launched_second_instance"
-            return "failed"
+    if not _open_lock.acquire(blocking=False):
+        return "already_opening"
+    try:
+        return _open_or_focus(exe_path, shortcut_path)
+    finally:
+        _open_lock.release()
 
-    if launch_app_clean(exe_path, shortcut_path=shortcut_path):
-        return "launched_cold"
-    return "failed"
+
+def _open_or_focus(exe_path: Path, shortcut_path: Optional[Path]) -> str:
+    def is_up() -> bool:
+        window = find_app_main_window(exe_path)
+        return bool(window and user32.IsWindowVisible(window[0]))
+
+    result = "focused"
+    found = find_app_main_window(exe_path)
+    if not found or not user32.IsWindowVisible(found[0]):
+        age = _app_age(exe_path)
+        if not found and age is not None and age >= STARTUP_WAIT_S:
+            # Quitting: a new process would hand over to the dying one and exit with it
+            _wait_until(lambda: _app_age(exe_path) is None, 3.0, interval=0.1)
+            age = None
+        if age is None:
+            if not launch_app_clean(exe_path, shortcut_path=shortcut_path):
+                return "failed"
+            age = 0.0
+            result = "launched_cold"
+        elif age < STARTUP_WAIT_S:
+            result = "waited_startup"
+        if age < STARTUP_WAIT_S:
+            _wait_until(
+                lambda: is_up() or _app_age(exe_path) is None,
+                STARTUP_WAIT_S - age,
+                interval=0.1,
+            )
+            found = find_app_main_window(exe_path)
+            if not found:
+                return "failed"
+
+    hwnd, pid = found
+    if not user32.IsWindowVisible(hwnd):
+        if _show_from_tray(hwnd, pid):
+            result = "shown_from_tray"
+        elif user32.IsHungAppWindow(hwnd):
+            return "not_responding"
+        elif launch_app_clean(exe_path, shortcut_path=shortcut_path) and _wait_until(
+            lambda: bool(user32.IsWindowVisible(hwnd)), 5.0
+        ):
+            result = "launched_second_instance"
+        else:
+            return "failed"
+    elif user32.IsIconic(hwnd):
+        result = "restored_iconic"
+    return result if activate_app_window(hwnd, pid) else "focus_denied"
