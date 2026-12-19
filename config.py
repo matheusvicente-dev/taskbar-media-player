@@ -66,10 +66,17 @@ class AppSettings:
 
     def save(self) -> None:
         self.clamp()
-        SETTINGS_PATH.write_text(
-            json.dumps(asdict(self), indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        data = json.dumps(asdict(self), indent=2, ensure_ascii=False)
+        # Swapped in only when complete: a shutdown halfway leaves the old file whole
+        temp = SETTINGS_PATH.with_name("settings.json.tmp")
+        with temp.open("w", encoding="utf-8") as file:
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+        try:
+            os.replace(temp, SETTINGS_PATH)
+        except PermissionError:  # another program has the file open, which only blocks the swap
+            SETTINGS_PATH.write_text(data, encoding="utf-8")
 
 
 def get_launch_command() -> str:

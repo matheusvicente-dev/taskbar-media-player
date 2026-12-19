@@ -3,4 +3,5 @@ __pycache__/
 *.log
 # preferências e caminhos deste computador
 settings.json
+settings.json.tmp
 keepalive.vbs

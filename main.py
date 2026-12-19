@@ -657,7 +657,7 @@ class TaskbarPlayerWindow(QWidget):
         return self.settings.animated_waves and self._media.has_media and self._media.is_playing
 
     def _indicator_target(self) -> float:
-        """Same widths as the taskbar's own: 16 px when active, 6 px when just running."""
+        """The taskbar's own widths, 16 px active and 6 px just running, unless it pulses."""
         if not self._media.has_media:
             return 0.0
         if not self._media.is_playing:
@@ -665,7 +665,7 @@ class TaskbarPlayerWindow(QWidget):
         if not self._breathes():
             return 16.0
         bass, mid, _high = self._audio_monitor.get_bands()
-        return 16.0 + 8.0 * max(bass, mid)
+        return 8.0 + (COVER_SIZE - 8.0) * max(bass, mid)
 
     def _needs_animation(self) -> bool:
         return (
@@ -690,7 +690,7 @@ class TaskbarPlayerWindow(QWidget):
         self._last_anim_time = now
 
         target = self._indicator_target()
-        width = self._indicator_w + (target - self._indicator_w) * min(1.0, 8.0 * dt)
+        width = self._indicator_w + (target - self._indicator_w) * min(1.0, 20.0 * dt)
         if abs(target - width) < 0.1:
             width = target
         if width != self._indicator_w:

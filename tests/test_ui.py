@@ -68,6 +68,18 @@ class SettingsTest(TempSettings):
         again = AppSettings.load()
         self.assertEqual((again.width, again.cover_radius), (300, 9))
 
+    def test_shutdown_while_saving_keeps_the_old_file(self):
+        AppSettings(width=300).save()
+        with mock.patch("config.os.replace", side_effect=KeyboardInterrupt):
+            self.assertRaises(KeyboardInterrupt, AppSettings(width=200).save)
+        self.assertEqual(AppSettings.load().width, 300)
+
+    def test_saves_while_another_program_has_the_file_open(self):
+        AppSettings(width=300).save()
+        with self.path.open(encoding="utf-8"):
+            AppSettings(width=200).save()
+        self.assertEqual(AppSettings.load().width, 200)
+
     def test_broken_file_falls_back_to_defaults(self):
         self.path.write_text("{", encoding="utf-8")
         self.assertEqual(AppSettings.load(), AppSettings())
@@ -252,7 +264,9 @@ class PlayerTest(TempSettings):
         self.player._audio_monitor.get_bands.return_value = (1.0, 0.5, 0.0)
         self.assertEqual(self.player._indicator_target(), 0.0)
         self.player._apply_media_state(SONG)
-        self.assertEqual(self.player._indicator_target(), 24.0)
+        self.assertEqual(self.player._indicator_target(), main.COVER_SIZE)
+        self.player._audio_monitor.get_bands.return_value = (0.0, 0.0, 1.0)
+        self.assertEqual(self.player._indicator_target(), 8.0)
         self.player.settings.animated_waves = False
         self.assertEqual(self.player._indicator_target(), 16.0)
         self.player._apply_media_state(MediaState(has_media=True, title="Valentine"))

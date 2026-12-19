@@ -2,7 +2,7 @@
 
 Um mini player que fica dentro da barra de tarefas do Windows 11 com a aparência de um botão nativo: fundo transparente, realce só ao passar o mouse e o mesmo tracinho que a barra mostra embaixo dos programas abertos. Mostra a capa, a música e os botões de voltar, tocar e avançar.
 
-O tracinho cresce um pouco com o som enquanto a música toca. As cores seguem o tema (claro ou escuro) e a cor de destaque do Windows. Quando falta espaço, o player encolhe até ficar só a capa.
+O tracinho pulsa com o som enquanto a música toca. As cores seguem o tema (claro ou escuro) e a cor de destaque do Windows. Quando falta espaço, o player encolhe até ficar só a capa.
 
 Funciona com o YouTube Music e com outros programas que aparecem nos controles de mídia do Windows.
 
